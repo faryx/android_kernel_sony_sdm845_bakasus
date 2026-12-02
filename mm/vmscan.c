@@ -61,6 +61,11 @@
 #include <trace/events/vmscan.h>
 
 struct scan_control {
+	/* Working set protection (le9uo) */
+	unsigned int anon_below_min:1;
+	unsigned int clean_below_low:1;
+	unsigned int clean_below_min:1;
+
 	/* How many pages shrink_list() should reclaim */
 	unsigned long nr_to_reclaim;
 
@@ -155,6 +160,19 @@ int vm_swappiness = 60;
  * The total number of pages which are beyond the high watermark within all
  * zones.
  */
+#ifndef page_is_file_lru
+#define page_is_file_lru(page) page_is_file_cache(page)
+#endif
+
+bool sysctl_workingset_protection __read_mostly = true;
+u8 sysctl_anon_min_ratio __read_mostly = CONFIG_ANON_MIN_RATIO;
+u8 sysctl_clean_low_ratio __read_mostly = CONFIG_CLEAN_LOW_RATIO;
+u8 sysctl_clean_min_ratio __read_mostly = CONFIG_CLEAN_MIN_RATIO;
+static unsigned long sysctl_anon_min_ratio_kb __read_mostly = 0;
+static unsigned long sysctl_clean_low_ratio_kb __read_mostly = 0;
+static unsigned long sysctl_clean_min_ratio_kb __read_mostly = 0;
+static unsigned long workingset_protection_prev_totalram __read_mostly = 0;
+
 unsigned long vm_total_pages;
 
 static LIST_HEAD(shrinker_list);
@@ -2287,6 +2305,15 @@ static void get_scan_count(struct lruvec *lruvec, struct mem_cgroup *memcg,
 	 * lruvec even if it has plenty of old anonymous pages unless the
 	 * system is under heavy pressure.
 	 */
+	/*
+	 * Force-scan anon if clean file pages is under vm.clean_low_ratio
+	 * or vm.clean_min_ratio.
+	 */
+	if (sc->clean_below_low || sc->clean_below_min) {
+		scan_balance = SCAN_ANON;
+		goto out;
+	}
+
 	if (!IS_ENABLED(CONFIG_BALANCE_ANON_FILE_RECLAIM) &&
 	    !inactive_list_is_low(lruvec, true, sc) &&
 	    lruvec_lru_size(lruvec, LRU_INACTIVE_FILE, sc->reclaim_idx) >> sc->priority) {
@@ -2387,8 +2414,11 @@ out:
 			BUG();
 		}
 
-		*lru_pages += size;
-		nr[lru] = scan;
+			if (file ? sc->clean_below_min : sc->anon_below_min)
+				scan = 0;
+
+			*lru_pages += size;
+			nr[lru] = scan;
 	}
 }
 
@@ -2595,6 +2625,81 @@ static inline bool should_continue_reclaim(struct pglist_data *pgdat,
 	return true;
 }
 
+int vm_workingset_protection_update_handler(const struct ctl_table *table, int write,
+							    void __user *buffer, size_t *lenp, loff_t *ppos)
+{
+	int val;
+	int ret;
+	struct ctl_table tmp = *table;
+
+	tmp.data = &val;
+	tmp.maxlen = sizeof(val);
+	val = *(u8 *)table->data;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (ret || !write)
+		return ret;
+	*(u8 *)table->data = (u8)val;
+	return 0;
+}
+
+static void prepare_workingset_protection(pg_data_t *pgdat, struct scan_control *sc)
+{
+	unsigned long node_mem_total;
+	struct sysinfo i;
+
+	if (!sysctl_workingset_protection) {
+		sc->anon_below_min = 0;
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+		return;
+	}
+
+	if (sysctl_anon_min_ratio || sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+		si_meminfo(&i);
+		node_mem_total = (unsigned long)i.totalram;
+
+		if (workingset_protection_prev_totalram != node_mem_total) {
+			sysctl_anon_min_ratio_kb =
+				node_mem_total * sysctl_anon_min_ratio / 100;
+			sysctl_clean_low_ratio_kb =
+				node_mem_total * sysctl_clean_low_ratio / 100;
+			sysctl_clean_min_ratio_kb =
+				node_mem_total * sysctl_clean_min_ratio / 100;
+			workingset_protection_prev_totalram = node_mem_total;
+		}
+	}
+
+	if (sysctl_anon_min_ratio) {
+		unsigned long reclaimable_anon =
+			node_page_state(pgdat, NR_ACTIVE_ANON) +
+			node_page_state(pgdat, NR_INACTIVE_ANON) +
+			node_page_state(pgdat, NR_ISOLATED_ANON);
+		sc->anon_below_min = reclaimable_anon < sysctl_anon_min_ratio_kb;
+	} else {
+		sc->anon_below_min = 0;
+	}
+
+	if (sysctl_clean_low_ratio || sysctl_clean_min_ratio) {
+		unsigned long reclaimable_file, dirty, clean;
+
+		reclaimable_file =
+			node_page_state(pgdat, NR_ACTIVE_FILE) +
+			node_page_state(pgdat, NR_INACTIVE_FILE) +
+			node_page_state(pgdat, NR_ISOLATED_FILE);
+		dirty = node_page_state(pgdat, NR_FILE_DIRTY);
+		if (reclaimable_file > dirty)
+			clean = reclaimable_file - dirty;
+		else
+			clean = 0;
+
+		sc->clean_below_low = clean < sysctl_clean_low_ratio_kb;
+		sc->clean_below_min = clean < sysctl_clean_min_ratio_kb;
+	} else {
+		sc->clean_below_low = 0;
+		sc->clean_below_min = 0;
+	}
+}
+
 static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 {
 	struct reclaim_state *reclaim_state = current->reclaim_state;
@@ -2627,6 +2732,8 @@ static bool shrink_node(pg_data_t *pgdat, struct scan_control *sc)
 
 			reclaimed = sc->nr_reclaimed;
 			scanned = sc->nr_scanned;
+
+			prepare_workingset_protection(pgdat, sc);
 
 			shrink_node_memcg(pgdat, memcg, sc, &lru_pages);
 			node_lru_pages += lru_pages;

@@ -236,6 +236,16 @@ config LZO_DECOMPRESS
 config LZ4_COMPRESS
 	tristate
 
+config LZ4KDR
+	tristate "LZ4KDR codec"
+	default y
+
+config LZ4KDR_COMPRESS
+	tristate
+
+config LZ4KDR_DECOMPRESS
+	tristate
+
 config LZ4HC_COMPRESS
 	tristate
 
